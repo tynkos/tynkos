@@ -1,0 +1,13 @@
+{
+  "entries": [
+    {
+      "path": "scripts/rename-allowlist.json",
+      "substrings": [
+        "ceoos",
+        "ceo os",
+        "ceo-os",
+        "ceo_os"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "tynkos",
+  "private": true,
+  "description": "Public community entry point for Tynk OS",
+  "type": "module",
+  "scripts": {
+    "rename-check": "node scripts/check-rename.mjs",
+    "test": "node --test scripts/check-rename.test.mjs",
+    "ci": "npm run rename-check && npm test"
+  }
+}
