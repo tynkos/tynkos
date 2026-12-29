@@ -1,2 +1,3 @@
-# ceoos
-The official ceoos.org public repository.
+# Tynk OS
+The official tynkos.org public repository.
+The official Tynk OS public repository.
