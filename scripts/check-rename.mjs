@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Deterministic rename guard for Tynk OS repositories.
- * Fails on any remaining former-name occurrence outside the explicit allowlist.
+ * Fails on any remaining former-name occurrence outside exact allowlisted hits.
  */
 
 import { execFileSync } from "node:child_process";
@@ -16,10 +16,13 @@ const FORMER = ["c", "e", "o", "o", "s"].join("");
 const FORMER_SPACED = ["ceo", "os"].join(" ");
 const FORMER_HYPHEN = ["ceo", "os"].join("-");
 const FORMER_UNDERSCORE = ["ceo", "os"].join("_");
+const NBSP = String.fromCharCode(0xa0);
+const NNBSP = String.fromCharCode(0x202f);
+const FIGSP = String.fromCharCode(0x2007);
 
 const TEXT_PATTERNS = [
   new RegExp(FORMER, "gi"),
-  new RegExp(`ceo[\\s\\u00a0\\u202f\\u2007_-]os`, "gi"),
+  new RegExp(`ceo[\\s${NBSP}${NNBSP}${FIGSP}_-]os`, "gi"),
 ];
 
 function toPosix(relPath) {
@@ -66,7 +69,7 @@ function listGitFiles() {
     .map((entry) => toPosix(entry));
 }
 
-function decodePercentOnce(value) {
+function decodeValidPercentSequences(value) {
   return value.replace(/%[0-9A-Fa-f]{2}/g, (seq) =>
     String.fromCharCode(Number.parseInt(seq.slice(1), 16)),
   );
@@ -84,9 +87,9 @@ function decodeUnicodeEscapes(value) {
 
 function detectionViews(value) {
   const views = [value];
-  const once = decodePercentOnce(value);
+  const once = decodeValidPercentSequences(value);
   if (once !== value) views.push(once);
-  const twice = decodePercentOnce(once);
+  const twice = decodeValidPercentSequences(once);
   if (twice !== once) views.push(twice);
   const unescaped = decodeUnicodeEscapes(value);
   if (unescaped !== value) views.push(unescaped);
@@ -112,13 +115,31 @@ function findMatches(value) {
   return found;
 }
 
-function stripAllowlisted(line, substrings) {
-  let remainder = line;
-  for (const substring of substrings) {
-    if (!substring) continue;
-    remainder = remainder.split(substring).join("");
+function countExact(haystack, needle) {
+  if (!needle) return 0;
+  let count = 0;
+  let index = 0;
+  while (index <= haystack.length - needle.length) {
+    const found = haystack.indexOf(needle, index);
+    if (found === -1) break;
+    count += 1;
+    index = found + needle.length;
   }
-  return remainder;
+  return count;
+}
+
+function stripExactCount(line, text, remaining) {
+  if (!text || remaining.count <= 0) return line;
+  let result = "";
+  let index = 0;
+  while (index < line.length && remaining.count > 0) {
+    const found = line.indexOf(text, index);
+    if (found === -1) break;
+    result += line.slice(index, found);
+    index = found + text.length;
+    remaining.count -= 1;
+  }
+  return result + line.slice(index);
 }
 
 function isProbablyBinary(buffer) {
@@ -139,7 +160,7 @@ function findAsciiByteMatches(buffer) {
     Buffer.from(FORMER_SPACED, "ascii"),
     Buffer.from(FORMER_HYPHEN, "ascii"),
     Buffer.from(FORMER_UNDERSCORE, "ascii"),
-    Buffer.from(["ceo", "os"].join(String.fromCharCode(0xa0)), "utf8"),
+    Buffer.from(["ceo", "os"].join(NBSP), "utf8"),
   ];
   const found = [];
   for (const needle of needles) {
@@ -232,25 +253,21 @@ function inflateZipEntries(buffer) {
   return entries;
 }
 
-function lineNumberAt(text, index) {
-  let line = 1;
-  for (let i = 0; i < index && i < text.length; i += 1) {
-    if (text[i] === "\n") line += 1;
-  }
-  return line;
-}
-
 function report(violations, filePath, line, matched) {
   violations.push(`${filePath}:${line}: ${matched}`);
 }
 
-function scanTextContent(violations, filePath, text, allowSubstrings) {
+function scanTextContent(violations, filePath, text, allowOccurrences) {
+  const remaining = (allowOccurrences ?? []).map((entry) => ({
+    text: entry.text,
+    count: entry.count,
+  }));
   const lines = text.split(/\n/);
   for (let i = 0; i < lines.length; i += 1) {
-    const original = lines[i].replace(/\r$/, "");
-    const remainder = allowSubstrings
-      ? stripAllowlisted(original, allowSubstrings)
-      : original;
+    let remainder = lines[i].replace(/\r$/, "");
+    for (const entry of remaining) {
+      remainder = stripExactCount(remainder, entry.text, entry);
+    }
     const matches = findMatches(remainder);
     for (const matched of matches) {
       report(violations, filePath, i + 1, matched);
@@ -287,45 +304,62 @@ function scanBinaryContent(violations, filePath, buffer) {
   }
 }
 
+function normalizeAllowlistEntry(entry, stale) {
+  if (!entry || typeof entry.path !== "string") {
+    stale.push("allowlist entry is missing a path");
+    return null;
+  }
+  const rel = toPosix(entry.path);
+  if (rel.includes("*") || rel.endsWith("/")) {
+    stale.push(`wildcard or directory exemption is not allowed: ${rel}`);
+    return null;
+  }
+  if (typeof entry.text !== "string" || entry.text.length === 0) {
+    stale.push(`allowlist entry is missing an exact string: ${rel}`);
+    return null;
+  }
+  if (!Number.isInteger(entry.count) || entry.count < 1) {
+    stale.push(`allowlist entry is missing a positive expected count: ${rel}`);
+    return null;
+  }
+  return { path: rel, text: entry.text, count: entry.count };
+}
+
 function allowlistMap(entries, tracked) {
   const map = new Map();
   const stale = [];
   const trackedSet = new Set(tracked);
-  for (const entry of entries) {
-    if (!entry || typeof entry.path !== "string") {
-      stale.push("allowlist entry is missing a path");
+  const grouped = new Map();
+
+  for (const raw of entries) {
+    const entry = normalizeAllowlistEntry(raw, stale);
+    if (!entry) continue;
+    if (!trackedSet.has(entry.path) || !fs.existsSync(path.join(ROOT, entry.path))) {
+      stale.push(`allowlist file no longer exists: ${entry.path}`);
       continue;
     }
-    const rel = toPosix(entry.path);
-    if (rel.includes("*") || rel.endsWith("/")) {
-      stale.push(`wildcard or directory exemption is not allowed: ${rel}`);
-      continue;
-    }
-    if (!trackedSet.has(rel) || !fs.existsSync(path.join(ROOT, rel))) {
-      stale.push(`allowlist file no longer exists: ${rel}`);
-      continue;
-    }
-    const substrings = Array.isArray(entry.substrings) ? entry.substrings : [];
-    if (substrings.length === 0) {
-      stale.push(`allowlist entry has no substrings: ${rel}`);
-      continue;
-    }
+    const list = grouped.get(entry.path) ?? [];
+    list.push(entry);
+    grouped.set(entry.path, list);
+  }
+
+  for (const [rel, list] of grouped) {
     const abs = path.join(ROOT, rel);
     const stat = fs.lstatSync(abs);
     const content = stat.isSymbolicLink()
       ? fs.readlinkSync(abs)
       : fs.readFileSync(abs, "utf8");
-    for (const substring of substrings) {
-      if (typeof substring !== "string" || substring.length === 0) {
-        stale.push(`invalid allowlist substring in ${rel}`);
-        continue;
-      }
-      if (!content.includes(substring)) {
-        stale.push(`stale allowlist occurrence in ${rel}: ${substring}`);
+    for (const entry of list) {
+      const actual = countExact(content, entry.text);
+      if (actual !== entry.count) {
+        stale.push(
+          `allowlist count mismatch in ${rel}: expected ${entry.count} of exact string, found ${actual}`,
+        );
       }
     }
-    map.set(rel, substrings);
+    map.set(rel, list);
   }
+
   return { map, stale };
 }
 
@@ -349,27 +383,26 @@ function main() {
       report(violations, rel, 0, matched);
     }
 
-    const allowSubstrings = map.get(rel) ?? null;
+    const allowOccurrences = map.get(rel) ?? null;
 
     if (stat.isSymbolicLink()) {
       const target = fs.readlinkSync(abs);
-      scanTextContent(violations, rel, target, allowSubstrings);
+      scanTextContent(violations, rel, target, allowOccurrences);
       continue;
     }
     if (!stat.isFile()) continue;
 
     const buffer = fs.readFileSync(abs);
     if (isZip(buffer) || isProbablyBinary(buffer)) {
-      if (allowSubstrings) {
-        const asText = buffer.toString("utf8");
-        scanTextContent(violations, rel, asText, allowSubstrings);
+      if (allowOccurrences) {
+        scanTextContent(violations, rel, buffer.toString("utf8"), allowOccurrences);
       } else {
         scanBinaryContent(violations, rel, buffer);
       }
       continue;
     }
 
-    scanTextContent(violations, rel, buffer.toString("utf8"), allowSubstrings);
+    scanTextContent(violations, rel, buffer.toString("utf8"), allowOccurrences);
   }
 
   if (violations.length > 0) {
@@ -383,4 +416,4 @@ if (isDirectRun) {
   main();
 }
 
-export { findMatches, FORMER };
+export { findMatches, decodeValidPercentSequences, FORMER };

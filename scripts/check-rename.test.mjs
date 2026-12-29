@@ -9,7 +9,10 @@ import assert from "node:assert/strict";
 const GUARD = path.join(path.dirname(fileURLToPath(import.meta.url)), "check-rename.mjs");
 const FORMER = ["c", "e", "o", "o", "s"].join("");
 const FORMER_UPPER = FORMER.toUpperCase();
+const FORMER_MIXED = ["C", "e", "O", "o", "S"].join("");
 const FORMER_SPACED = ["CEO", "OS"].join(" ");
+const FORMER_HYPHEN = ["ceo", "os"].join("-");
+const FORMER_UNDERSCORE = ["ceo", "os"].join("_");
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tynkos-rename-"));
@@ -33,10 +36,20 @@ function runGuard(dir) {
 }
 
 function writeAllowlist(dir, entries) {
-  fs.writeFileSync(
-    path.join(dir, "scripts", "rename-allowlist.json"),
-    JSON.stringify({ entries }, null, 2),
-  );
+  const allowPath = path.join(dir, "scripts", "rename-allowlist.json");
+  fs.writeFileSync(allowPath, JSON.stringify({ entries }, null, 2));
+  const content = fs.readFileSync(allowPath, "utf8");
+  const adjusted = entries.map((entry) => {
+    if (entry.path !== "scripts/rename-allowlist.json") return entry;
+    return { ...entry, count: content.split(entry.text).length - 1 };
+  });
+  fs.writeFileSync(allowPath, JSON.stringify({ entries: adjusted }, null, 2));
+}
+
+function encodePercent(text) {
+  return [...text]
+    .map((ch) => `%${ch.charCodeAt(0).toString(16).padStart(2, "0")}`)
+    .join("");
 }
 
 test("ordinary CEO wording passes", () => {
@@ -72,11 +85,30 @@ test("uppercase former name fails", () => {
   assert.match(result.stderr, /app\.txt:1:/);
 });
 
+test("mixed-case former name fails", () => {
+  const dir = makeRepo();
+  fs.writeFileSync(path.join(dir, "mixed.txt"), `${FORMER_MIXED}://vault\n`);
+  const result = runGuard(dir);
+  assert.equal(result.status, 1);
+});
+
 test("separated former display form fails", () => {
   const dir = makeRepo();
   fs.writeFileSync(path.join(dir, "notes.md"), `${FORMER_SPACED} launch\n`);
   const result = runGuard(dir);
   assert.equal(result.status, 1);
+});
+
+test("hyphen and underscore spacing variants fail", () => {
+  const dir = makeRepo();
+  fs.writeFileSync(
+    path.join(dir, "spacing.txt"),
+    `${FORMER_HYPHEN}\n${FORMER_UNDERSCORE}\n`,
+  );
+  const result = runGuard(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /spacing\.txt:1:/);
+  assert.match(result.stderr, /spacing\.txt:2:/);
 });
 
 test("percent-encoded former name fails", () => {
@@ -85,6 +117,41 @@ test("percent-encoded former name fails", () => {
   fs.writeFileSync(path.join(dir, "link.txt"), `${encoded}://vault\n`);
   const result = runGuard(dir);
   assert.equal(result.status, 1);
+});
+
+test("invalid percent sequence does not disable decoding", () => {
+  const dir = makeRepo();
+  fs.writeFileSync(path.join(dir, "link.txt"), `%63${FORMER.slice(1)}%ZZ\n`);
+  const result = runGuard(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /link\.txt:1:/);
+});
+
+test("fully percent-encoded URL variant fails", () => {
+  const dir = makeRepo();
+  fs.writeFileSync(
+    path.join(dir, "url.txt"),
+    `https://example.test/${encodePercent(FORMER)}/docs\n`,
+  );
+  const result = runGuard(dir);
+  assert.equal(result.status, 1);
+});
+
+test("plain URL variants fail", () => {
+  const dir = makeRepo();
+  fs.writeFileSync(
+    path.join(dir, "urls.txt"),
+    [
+      `https://${FORMER}.org`,
+      `https://github.com/${FORMER}/${FORMER}-hq`,
+      `https://app.${FORMER}.org/auth/callback`,
+    ].join("\n") + "\n",
+  );
+  const result = runGuard(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /urls\.txt:1:/);
+  assert.match(result.stderr, /urls\.txt:2:/);
+  assert.match(result.stderr, /urls\.txt:3:/);
 });
 
 test("unicode-escaped former name fails", () => {
@@ -111,34 +178,47 @@ test("UTF-16LE binary occurrence fails", () => {
   assert.equal(result.status, 1);
 });
 
-test("allowlisted exact substring passes and extra occurrence fails", () => {
+test("exact allowlisted occurrence count passes and extra occurrence fails", () => {
   const dir = makeRepo();
   const allowed = `${FORMER}-dev`;
   fs.writeFileSync(path.join(dir, "infra.txt"), `bucket ${allowed}\n`);
   writeAllowlist(dir, [
-    { path: "infra.txt", substrings: [allowed] },
-    { path: "scripts/rename-allowlist.json", substrings: [allowed] },
+    { path: "infra.txt", text: allowed, count: 1 },
+    { path: "scripts/rename-allowlist.json", text: allowed, count: 1 },
   ]);
   let result = runGuard(dir);
   assert.equal(result.status, 0, result.stderr);
 
-  fs.writeFileSync(path.join(dir, "infra.txt"), `bucket ${allowed} and ${FORMER}\n`);
+  fs.writeFileSync(path.join(dir, "infra.txt"), `bucket ${allowed}\nsecond ${allowed}\n`);
   result = runGuard(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /count mismatch/);
+});
+
+test("allowlisted file still fails on a different former-name occurrence", () => {
+  const dir = makeRepo();
+  const allowed = `${FORMER}-dev`;
+  fs.writeFileSync(path.join(dir, "infra.txt"), `bucket ${allowed} and ${FORMER}\n`);
+  writeAllowlist(dir, [
+    { path: "infra.txt", text: allowed, count: 1 },
+    { path: "scripts/rename-allowlist.json", text: allowed, count: 1 },
+  ]);
+  const result = runGuard(dir);
   assert.equal(result.status, 1);
 });
 
 test("stale allowlist entry fails", () => {
   const dir = makeRepo();
   fs.writeFileSync(path.join(dir, "infra.txt"), "tynkos-dev\n");
-  writeAllowlist(dir, [{ path: "infra.txt", substrings: [`${FORMER}-dev`] }]);
+  writeAllowlist(dir, [{ path: "infra.txt", text: `${FORMER}-dev`, count: 1 }]);
   const result = runGuard(dir);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /stale allowlist/);
+  assert.match(result.stderr, /count mismatch/);
 });
 
 test("missing allowlisted file fails", () => {
   const dir = makeRepo();
-  writeAllowlist(dir, [{ path: "gone.txt", substrings: [FORMER] }]);
+  writeAllowlist(dir, [{ path: "gone.txt", text: FORMER, count: 1 }]);
   const result = runGuard(dir);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /no longer exists/);
